@@ -14,7 +14,7 @@ Usage:
     python batch_runner.py --headless         # headless Chrome
 """
 
-import subprocess, json, os, sys, re, argparse, time, glob
+import subprocess, json, os, sys, re, argparse, time, glob, shutil
 from datetime import datetime
 
 import pandas as pd
@@ -22,9 +22,18 @@ import pandas as pd
 from asset_mapper import COMP_MAP
 
 SCRAPER_DIR  = os.path.dirname(os.path.abspath(__file__))
-OUTPUT_DIR   = os.path.join(SCRAPER_DIR, 'property_reports')
+DATA_DIR     = os.path.join(SCRAPER_DIR, 'data')   # each run gets data/<date_time>/
 ENGRAIN_JSON = os.path.join(SCRAPER_DIR, 'engrain_results_latest.json')
 NORMAL_JSON  = os.path.join(SCRAPER_DIR, 'normal_results_latest.json')
+
+# Written to disk the instant each phase finishes. main.py polls for these
+# (and mirrors them into the Actor's Key-Value Store) so that if an Apify
+# platform migration kills this process mid-run, a restarted main.py can tell
+# whether engrain_harvester.py already completed — and its units were already
+# incrementally pushed to the dataset — before restarting, instead of
+# blindly re-running it and pushing a full duplicate batch of rows.
+ENGRAIN_MARKER     = os.path.join(SCRAPER_DIR, 'phase_engrain_complete.marker')
+UNITCRAWLER_MARKER = os.path.join(SCRAPER_DIR, 'phase_unitcrawler_complete.marker')
 
 
 def _latest_json(prefix: str) -> str:
@@ -171,10 +180,13 @@ def group_results(engrain_json: str = None, normal_json: str = None):
         for url, count in sorted(unmatched_counts.items(), key=lambda x: -x[1]):
             print(f'    {count:>4} units  {url}', flush=True)
 
-    os.makedirs(OUTPUT_DIR, exist_ok=True)
-    ts = datetime.now().strftime('%Y%m%d_%H%M%S')
+    # One folder per run: data/2026-07-15_11-30-05/ holds every CSV from this run
+    now     = datetime.now()
+    ts      = now.strftime('%Y%m%d_%H%M%S')
+    run_dir = os.path.join(DATA_DIR, now.strftime('%Y-%m-%d_%H-%M-%S'))
+    os.makedirs(run_dir, exist_ok=True)
 
-    print(f'\n📊 Saving {len(grouped)} community reports to {OUTPUT_DIR}/', flush=True)
+    print(f'\n📊 Saving {len(grouped)} community reports to {run_dir}/', flush=True)
 
     for adara_prop in sorted(COMP_MAP.keys()):
         units = grouped.get(adara_prop)
@@ -183,7 +195,7 @@ def group_results(engrain_json: str = None, normal_json: str = None):
             continue
 
         safe = re.sub(r'[^\w\s-]', '', adara_prop).strip().replace(' ', '_')
-        out_csv = os.path.join(OUTPUT_DIR, f'{safe}_{ts}.csv')
+        out_csv = os.path.join(run_dir, f'{safe}_{ts}.csv')
 
         df = pd.DataFrame(units)
         cols = [c for c in OUTPUT_COLS if c in df.columns]
@@ -198,13 +210,56 @@ def group_results(engrain_json: str = None, normal_json: str = None):
             row['adara_property'] = adara_prop
             rows.append(row)
     if rows:
-        combined_csv = os.path.join(SCRAPER_DIR, f'combined_results_{ts}.csv')
+        combined_csv = os.path.join(run_dir, f'combined_results_{ts}.csv')
         df_all = pd.DataFrame(rows)
         cols = [c for c in OUTPUT_COLS if c in df_all.columns]
         df_all[cols].to_csv(combined_csv, index=False)
         print(f'\n  📋 Combined: {len(rows)} units → {os.path.basename(combined_csv)}', flush=True)
 
     return grouped
+
+
+# ── Inter-phase cleanup ──────────────────────────────────────────────────────
+
+def _cleanup_chrome():
+    """Reclaim RAM/tmp between scraper phases WITHOUT disturbing the shared
+    Xvfb display or SeleniumBase's patched UC driver.
+
+    IMPORTANT: the whole Actor runs under ONE Xvfb display started by
+    `xvfb-run` at the top level, and both scrapers share it. Earlier this
+    function also killed `uc_driver` and wiped `/tmp/xvfb*` + `/tmp/.X*-lock`,
+    which tore the display out from under phase 2 — every make_driver in
+    unit_crawler then died instantly with 'Runtime.evaluate wasn't found'.
+    So: skip process-killing entirely (phase 1 quits its own drivers) and
+    clear only Chrome profile temp dirs. Leave Xvfb, its lock, and the UC
+    driver alone."""
+    print('\n🧹 Cleaning up Chrome processes and temp profiles before next phase...',
+          flush=True)
+    # Do NOT pkill between phases. Phase 1 (engrain_harvester) already quits
+    # its own drivers in worker()'s finally block, so there are no orphaned
+    # Chrome processes to reap here. A blanket `pkill -f chrome` is dangerous
+    # on this image: it can match the Xvfb-launched browser and SeleniumBase's
+    # patched uc_driver, and killing either breaks phase 2's make_driver with
+    # 'Runtime.evaluate wasn't found'. We only clear stale Chrome profile temp
+    # dirs to reclaim disk — never touching Xvfb (/tmp/.X*-lock, /tmp/xvfb*)
+    # or the uc_driver cache.
+    time.sleep(3)
+    # Only Chrome's own profile/cache temp dirs. NOTHING matching xvfb / .X*-lock.
+    patterns = ['/tmp/.com.google.Chrome*', '/tmp/.org.chromium.Chromium*',
+                '/tmp/chrome_*', '/tmp/tmp*downloaded_files']
+    removed = 0
+    for pat in patterns:
+        for path in glob.glob(pat):
+            try:
+                shutil.rmtree(path, ignore_errors=True) if os.path.isdir(path) \
+                    else os.remove(path)
+                removed += 1
+            except Exception:
+                pass
+    time.sleep(7)
+    print(f'   Done — cleared {removed} stale Chrome temp entries '
+          f'(left Xvfb + UC driver intact).',
+          flush=True)
 
 
 # ── Main ─────────────────────────────────────────────────────────────────────
@@ -218,6 +273,11 @@ def main():
                     help='Worker count passed to both scrapers (default: auto)')
     ap.add_argument('--headless', action='store_true',
                     help='Run Chrome headless (required on cloud / no-display environments)')
+    ap.add_argument('--skip-engrain', action='store_true',
+                    help='Skip engrain_harvester.py entirely and go straight to '
+                         'unit_crawler.py. Used by main.py when resuming after a '
+                         'migration restart where engrain already completed (and its '
+                         'rows were already pushed to the dataset) before the restart.')
     args = ap.parse_args()
 
     extra = []
@@ -230,8 +290,49 @@ def main():
     engrain_out = normal_out = None
 
     if not args.group_only:
-        ec1, engrain_out = _run_scraper('engrain_harvester.py', extra)
-        ec2, normal_out  = _run_scraper('unit_crawler.py', extra)
+        if args.skip_engrain:
+            print('\n⏭  --skip-engrain set: engrain_harvester.py already completed '
+                  '(and its units were already pushed to the dataset) before a prior '
+                  'restart. Skipping it and going straight to unit_crawler.py.',
+                  flush=True)
+            ec1 = 0
+        else:
+            # Fresh phase-1 attempt — clear any stale marker from a previous
+            # container before running, so a crash partway through phase 1 can't
+            # be mistaken for a completed phase.
+            for marker in (ENGRAIN_MARKER, UNITCRAWLER_MARKER):
+                try:
+                    os.remove(marker)
+                except FileNotFoundError:
+                    pass
+            ec1, engrain_out = _run_scraper('engrain_harvester.py', extra)
+            # Marker means "this phase's units are already in the dataset" —
+            # only true on a clean exit. The 2026-07-16 ImportError run proved
+            # the unconditional version wrong: both scrapers exited 1 with
+            # zero units, yet got checkpointed as complete, so a migration
+            # restart would have skipped everything and produced nothing.
+            if ec1 == 0:
+                try:
+                    with open(ENGRAIN_MARKER, 'w') as f:
+                        f.write(datetime.now().isoformat())
+                except OSError as e:
+                    print(f'  ⚠️  Could not write engrain completion marker: {e}', flush=True)
+            else:
+                print(f'  ⚠️  engrain_harvester.py exited {ec1} — NOT marking '
+                      f'phase complete (a restart should re-run it).', flush=True)
+            _cleanup_chrome()  # reclaim RAM/tmp so unit_crawler gets a clean slate
+
+        ec2, normal_out = _run_scraper('unit_crawler.py', extra)
+        if ec2 == 0:
+            try:
+                with open(UNITCRAWLER_MARKER, 'w') as f:
+                    f.write(datetime.now().isoformat())
+            except OSError as e:
+                print(f'  ⚠️  Could not write unit_crawler completion marker: {e}', flush=True)
+        else:
+            print(f'  ⚠️  unit_crawler.py exited {ec2} — NOT marking phase '
+                  f'complete (a restart should re-run it).', flush=True)
+
         if ec1 != 0 and ec2 != 0:
             print('\n❌ Both scrapers failed — skipping grouping to preserve last good output.',
                   flush=True)

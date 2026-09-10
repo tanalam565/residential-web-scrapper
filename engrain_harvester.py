@@ -21,6 +21,7 @@ from proxy_handler import ProxyPool
 from site_urls import ENGRAIN_URLS as DEFAULT_URLS, ENGRAIN_NAMES as PROPERTY_NAMES
 from crawler_helpers import (
     DEBUG, dbg, js_click, dismiss,
+    make_driver,
     _get_transfer_bytes, _fmt_bytes,
     RE_BEDS, RE_BATH, RE_SQFT, RE_PRICE,
     RE_DATE_EXPLICIT, RE_DATE, RE_PROMO, RE_ADDRESS,
@@ -52,70 +53,6 @@ RE_FLOORPLAN_LABEL = re.compile(r'(?:Floor\s*Plan|Model|Floorplan)\s*[:\-]\s*([A
 # RE_BEDS, RE_BATH, RE_SQFT, RE_PRICE, RE_DATE_EXPLICIT, RE_DATE, RE_PROMO, RE_ADDRESS
 # imported from helpers.py above.
 
-def make_driver(headless=False, proxy_port=None):
-    is_linux = platform.system() == 'Linux'
-    extra = (
-        '--disable-dev-shm-usage,'
-        '--disable-extensions,'
-        '--no-first-run,'
-        '--disable-background-networking,'
-        '--disable-default-apps,'
-        '--mute-audio,'
-        '--disable-sync,'
-        '--disable-translate,'
-        '--disable-background-timer-throttling,'
-        '--disable-renderer-backgrounding,'
-        '--disable-backgrounding-occluded-windows,'
-        '--disable-remote-fonts,'
-        '--disable-webgl,'
-        '--disk-cache-size=67108864,'
-        '--media-cache-size=1,'
-        '--disable-component-update,'
-        '--disable-breakpad,'
-        '--disable-domain-reliability,'
-        '--disable-speculative-preconnect,'
-        '--metrics-recording-only,'
-        '--disable-back-forward-cache,'
-        '--safebrowsing-disable-auto-update,'
-        '--disable-component-extensions-with-background-pages,'
-        '--blink-settings=imagesEnabled=false,'
-        '--disable-features=PrefetchPrivacyChanges,Prerender2,SpeculationRulesPrefetchFuture,SpeculationRulesPrefetchProxy'
-    )
-    if proxy_port:
-        extra += f',--proxy-server=127.0.0.1:{proxy_port}'
-    d = Driver(
-        uc=True, headless2=headless, disable_csp=True,
-        no_sandbox=is_linux,
-        disable_gpu=headless,
-        chromium_arg=extra,
-    )
-    try:
-        d.execute_cdp_cmd("Network.enable", {})
-        d.execute_cdp_cmd("Network.setBlockedURLs", {"urls": _CDP_BLOCKED_URLS})
-        d.execute_cdp_cmd("Network.setCacheDisabled", {"cacheDisabled": False})
-        d.execute_cdp_cmd("Network.setBypassServiceWorker", {"bypass": True})
-        d.execute_cdp_cmd("Network.setExtraHTTPHeaders",
-                          {"headers": {"Accept-Encoding": "br, zstd, gzip"}})
-        d.execute_cdp_cmd("Page.addScriptToEvaluateOnNewDocument", {"source": (
-            "(function(){"
-            "var o=new MutationObserver(function(m){"
-            "m.forEach(function(x){"
-            "x.addedNodes.forEach(function(n){"
-            "if(n.tagName==='LINK'&&"
-            "(n.rel==='prefetch'||n.rel==='prerender'||"
-            "(n.rel==='preload'&&n.getAttribute('as')==='fetch')))"
-            "n.remove();})});});"
-            "o.observe(document.documentElement,{childList:true,subtree:true});"
-            "})()"
-        )})
-    except Exception:
-        pass
-    if not headless:
-        try: d.maximize_window()
-        except Exception: pass
-    d.set_window_size(1920, 1080)
-    d.set_page_load_timeout(45)
-    return d
 
 def handle_turnstile_if_present(driver, url, wid):
     dbg(wid, "  Checking for Cloudflare Turnstile...")
@@ -1053,6 +990,7 @@ def discover_and_extract(driver, url, wid):
     methods = [("brookfield", lambda: _try_brookfield(driver, prop, url, wid)),
         ("jd-fp-unit-card", lambda: _try_jdfp_unit_cards(driver, prop, url, wid)),
         ("sightmap-iframe", lambda: _try_sightmap_iframe(driver, prop, url, wid)),
+        ("sightmap-link", lambda: _try_sightmap_link(driver, prop, url, wid)),
         ("entrata-beans-map", lambda: _try_entrata_map(driver, prop, url, wid)),
         ("irt-unit-list", lambda: _try_irt_unit_list(driver, prop, url, wid)),
         ("yardi-sightmap", lambda: _try_yardi_sightmap(driver, prop, url, wid)),
@@ -1145,6 +1083,57 @@ def _try_sightmap_iframe(driver, prop, url, wid):
             if units: return units
         except: driver.switch_to.default_content()
     return []
+
+def _try_sightmap_link(driver, prop, url, wid):
+    """SightMap behind a LINK instead of an inline iframe.
+
+    Some sites (e.g. agorastoneoak.com) don't embed their SightMap in the
+    page — they only link to it ('Interactive Site Map' →
+    sightmap.com/embed/<id>). The iframe method finds nothing there and the
+    cascade used to fall through to text parsing, which turned the page's
+    floorplan marketing cards into junk rows (constant phone-fragment apt
+    '636463', 'Available Units' in the date column — 2026-08-18 dataset).
+    archerstonecanyon.com, the same platform with the map embedded inline,
+    scrapes perfectly — so navigating to the embed URL and running the
+    existing SightMap logic on it yields the same real per-unit data.
+
+    Positioned in the cascade after sightmap-iframe, so it only runs when no
+    inline map exists; healthy sites never reach it. Restores the original
+    page before returning empty so later methods see the page they expect."""
+    driver.switch_to.default_content()
+    embed_url = ''
+    try:
+        for a in driver.find_elements(By.CSS_SELECTOR, "a[href*='sightmap.com/embed']"):
+            href = a.get_attribute('href') or ''
+            if 'sightmap.com/embed' in href:
+                embed_url = href
+                break
+    except Exception:
+        return []
+    if not embed_url:
+        return []
+    dbg(wid, f"    following SightMap embed link → {embed_url}")
+    try:
+        driver.get(embed_url)
+        time.sleep(3)
+        _wait_for_sightmap_units(driver, wid, timeout=20)
+        floors = _discover_floors_with_retry(driver, wid)
+        units = _scrape_sightmap_unit_list(driver, prop, url, wid, floors)
+        if not units:
+            units = _extract_with_floors(driver, prop, url, wid, card_sel=None)
+        if units:
+            return units
+    except Exception as e:
+        dbg(wid, f"    sightmap-link error: {e}")
+    # Nothing found on the embed — go back so later cascade methods run
+    # against the original page rather than the SightMap app.
+    try:
+        driver.get(url)
+        time.sleep(2)
+    except Exception:
+        pass
+    return []
+
 
 def _try_entrata_map(driver, prop, url, wid):
     driver.switch_to.default_content()
@@ -1669,6 +1658,70 @@ def _scrape_iframe_text(driver, prop, url, floor_label, wid):
         except: pass
     return _parse_text_blocks(text, prop, url, floor_label)
 
+_TEXTBLOCK_JUNK_MODEL = re.compile(
+    r'fee|filter|menu|skip|photo|amenit|bathroom|bedroom|available|detail'
+    r'|view|tour|apply|contact|search|occurrence|name\s*:|screen.?reader'
+    r'|^plans?$|^floors?\b|^home$|galler|resident|special|location'
+    r'|neighborhood|sitemap|faq|login|portal|schedule', re.I)
+
+
+def _accept_text_block_unit(d, prop, floor_label, url, units):
+    """Acceptance gate for text-parsed blocks (digit guard + plan salvage).
+
+    A real apartment number always contains a digit — verified across 5,546
+    production rows (2026-08-18 dataset: every one of the 10 letters-only
+    apt values was page furniture: 'Fee', 'should', 'More', 'Amenities'...).
+    Page text around unit cards (fees disclosures, nav, accessibility
+    banners, marketing copy) also contains the split-trigger words
+    Apt/Home/UNIT/#, so the block splitter inevitably produces junk blocks;
+    this gate is what keeps them out of the output.
+
+    Salvage: if the block has no unit number but carries a clean floorplan
+    with rent AND beds/sqft (e.g. theayvaapts' plan cards), emit a
+    plan-level row using the "<model> (plan)" convention from unit_crawler
+    Model 14 instead of losing the data."""
+    if not d['apt_number'] or not (d['rent'] or d['sqft'] or d['beds']):
+        return
+    if re.search(r'\d', d['apt_number']):
+        units.append(make_row(d, prop, floor_label, url))
+        return
+    model = str(d.get('model_number') or '').strip()
+    if (model and len(model) <= 30 and '$' not in model
+            and not _TEXTBLOCK_JUNK_MODEL.search(model)
+            and d['rent'] and d['sqft']):
+        d = dict(d)
+        d['apt_number'] = f"{model} (plan)"
+        units.append(make_row(d, prop, floor_label, url))
+        print(f"    ♻️ text-parse: no unit number in block — salvaged "
+              f"plan-level row {model!r}", flush=True)
+        return
+    print(f"    ⛔ text-parse: dropped no-digit apt {d['apt_number']!r} "
+          f"(page furniture, not a unit)", flush=True)
+
+
+def _dedupe_prefer_model(units):
+    """Collapse duplicate apt_numbers from one page, preferring the entry
+    that carries a floorplan/model. Cortland-style pages repeat 'Apt #4102'
+    twice per card (link text + bold title), so the splitter yields the same
+    unit once bare and once with its plan — 34 duplicate rows in the
+    2026-08-18 dataset."""
+    by_apt = {}
+    order = []
+    for u in units:
+        key = str(u.get('apt_number', '')).strip().lower()
+        if key not in by_apt:
+            by_apt[key] = u
+            order.append(key)
+        elif (not str(by_apt[key].get('model_number') or '').strip()
+              and str(u.get('model_number') or '').strip()):
+            by_apt[key] = u
+    deduped = [by_apt[k] for k in order]
+    if len(deduped) < len(units):
+        print(f"    ♻️ text-parse: collapsed {len(units) - len(deduped)} "
+              f"duplicate apt rows (kept the copy with a model)", flush=True)
+    return deduped
+
+
 def _parse_text_blocks(text, prop, url, floor_label):
     units = []
     apt_blocks = re.split(r'(?=(?:APT|Apt|HOME|Home)\s+\d|\bUNIT\s+(?:#\s*)?[A-Z0-9]|#\s*[\w-]{2,})', text)
@@ -1677,18 +1730,16 @@ def _parse_text_blocks(text, prop, url, floor_label):
             block = block.strip()
             if len(block) < 15: continue
             d = parse_card(block)
-            if d['apt_number'] and (d['rent'] or d['sqft'] or d['beds']):
-                units.append(make_row(d, prop, floor_label, url))
-        if units: return units
+            _accept_text_block_unit(d, prop, floor_label, url, units)
+        if units: return _dedupe_prefer_model(units)
     fp_blocks = re.split(r'\n(?=[A-Z][A-Z0-9 ]{0,8}\n\d\s*(?:bed|Bed|BR))', text)
     if len(fp_blocks) > 1:
         for block in fp_blocks:
             block = block.strip()
             if len(block) < 15 or ('$' not in block and not RE_BEDS.search(block)): continue
             d = parse_card(block)
-            if d['apt_number'] and (d['rent'] or d['sqft'] or d['beds']):
-                units.append(make_row(d, prop, floor_label, url))
-    return units
+            _accept_text_block_unit(d, prop, floor_label, url, units)
+    return _dedupe_prefer_model(units)
 
 # ── PROMOTIONS ────────────────────────────────────────────────────────────────
 def safe_text(el):
@@ -2053,6 +2104,23 @@ def _send_notification(critical_urls):
     for url, days in critical_urls:
         print(f"   ❌ {url}  ({days} days)", flush=True)
 
+INCREMENTAL_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'incremental_units.jsonl')
+
+def _append_incremental(r):
+    """Append this URL's units to a running JSONL file the instant they're
+    scraped. main.py tails this file and pushes new rows to the Apify
+    dataset while the run is still in progress — so a mid-run crash doesn't
+    lose everything scraped before it."""
+    units = (r or {}).get('units') or []
+    if not units:
+        return
+    try:
+        with open(INCREMENTAL_FILE, 'a', encoding='utf-8') as f:
+            for u in units:
+                f.write(json.dumps(u) + '\n')
+    except Exception:
+        pass  # incremental push is best-effort; never let it break scraping
+
 def _run_batch(urls, nw, headless, t0):
     """Spin up `nw` worker processes for the given url list and collect results."""
     buckets = [[] for _ in range(nw)]
@@ -2067,6 +2135,7 @@ def _run_batch(urls, nw, headless, t0):
         try:
             r = q.get(timeout=1)
             results.append(r)
+            if r: _append_incremental(r)
             n = len(r.get('units', []))
             site = r['url'].split('/')[2].replace('www.', '')
             print(f"  {'✅' if n>0 else '❌'} {len(results)}/{len(urls)} | {n:3d} units | "
@@ -2080,9 +2149,13 @@ def _run_batch(urls, nw, headless, t0):
         try:
             r = q.get_nowait()
             results.append(r)
+            if r: _append_incremental(r)
         except Exception:
             break
     for p in ps: p.join()
+    # Guard: a worker can queue None on pathological exits — drop them so the
+    # safety net below doesn't crash and wipe the whole batch's results.
+    results = [r for r in results if r]
     # Safety net: worker process crash may leave some URLs unqueued
     seen = {r['url'] for r in results}
     for url in urls:
@@ -2159,6 +2232,11 @@ def main():
               f"Waiting {args.retry_delay}s ({args.retry_delay//60}m {args.retry_delay%60}s)...", flush=True)
         time.sleep(args.retry_delay)
         print(f"\n🔄 Retry attempt {attempt} — {len(failed)} URLs\n", flush=True)
+        # Hybrid proxy mode: enable the standby proxy list for retry passes only
+        if os.environ.get('PROXY_RETRY_ACTIVE') != '1' and os.path.exists(
+                os.path.join(os.path.dirname(os.path.abspath(__file__)), 'proxy_list_retry.txt')):
+            os.environ['PROXY_RETRY_ACTIVE'] = '1'
+            print('🔀 Hybrid mode: enabling proxy list for retry passes', flush=True)
         retry_nw = min(nw, len(failed))
         results = _run_batch(failed, retry_nw, args.headless, t0)
         # Merge: replace original failed entries with retry results

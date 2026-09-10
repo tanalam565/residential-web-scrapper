@@ -19,7 +19,14 @@ ENGRAIN_URLS = [
     "https://callowayatlascolinas.com/floorplans/",
     "https://rent.brookfieldproperties.com/floorplans/?nab=1&propertyId[]=1807793",
     "https://www.rainymeadows.com/floorplans/#location",
-    "https://www.casaazultownhomes.com/floorplans/#location",
+    # casaazultownhomes.com replatformed under new management (Arbor
+    # Properties, Webflow + AppFolio) — the old /floorplans/#location URL now
+    # 404s. No SightMap on the new site; /availability is where listings
+    # render. Engrain's table/text-block fallbacks may pick units up, but this
+    # needs a verification pass — if the AppFolio embed stays unreadable,
+    # this property should move to NORMAL_URLS with a supported model or be
+    # flagged for manual handling.
+    "https://www.casaazultownhomes.com/availability",
     "https://meravintagepark.com/floorplans/",
     "https://www.ivypointcypress.com/floorplans/#location",
     "https://www.discoveryatwestroad.com/floorplans/#location",
@@ -43,6 +50,13 @@ ENGRAIN_URLS = [
     "https://www.vecinaapts.com/san-antonio/vecina-mt/conventional/",
     "https://sawmillvillageapts.com/floorplans/",
     "https://www.akelius-properties.us/leander-park/floorplans",
+    # willowickapt.com rebuilt on RentCafe/Yardi (rebranded "The Wick", Jul
+    # 2026) and its /floorplans page now embeds a SightMap
+    # (sightmap.com/embed/m9pz8q24pk1) — verified live with 28 units listed.
+    # It previously sat in NORMAL_URLS where Models 4/5 found 0 units because
+    # the old DOM they targeted no longer exists. Engrain's sightmap-iframe
+    # strategy is the right tool now.
+    "https://www.willowickapt.com/floorplans",
     "https://www.liveatgreenhouseapartments.com/houston-tx-apartments/greenhouse/conventional/",
     "https://harlowspringcypress.com/floorplans/",
     "https://villasatlegacy-plano.com/floorplans/",
@@ -58,7 +72,9 @@ ENGRAIN_URLS = [
     "https://elanmedcenter.com/floorplans/",
     "https://www.mezzomedcenter.com/Floor-plans.aspx?oll_ilm=obl&oll_utm_source=gmb&oll_utm_medium=organic",
     "https://adenineapartments.com/floorplans/",
-    "https://www.avenuesatcypress.com/cypress/avenues-at-cypress/conventional/",
+    # avenuesatcypress.com moved to NORMAL_URLS 2026-08-18 — the site is an
+    # Entrata platform property (unit_crawler Model 5/7 territory); in the
+    # engrain list it fell through to text parsing and produced junk rows.
     "https://cortland.com/apartments/cortland-north-haven/available-apartments/",
     "https://cortland.com/apartments/cortland-waters-edge/available-apartments/",
     "https://www.thearborsofeulessapartments.com/apartments/tx/euless/floor-plans#/",
@@ -105,6 +121,7 @@ ENGRAIN_NAMES = {
     "rent.brookfieldproperties.com": "The Arbors of Las Colinas",
     "callowayatlascolinas.com": "Calloway at Las Colinas",
     "casaazultownhomes.com": "casaazul Townhomes",
+    "willowickapt.com": "The Wick",
     "rainymeadows.com": "Rainy meadows",
     "meravintagepark.com": "Mera Vintage Park",
     "discoveryatwestroad.com": "Discovery AT WEST ROAD",
@@ -146,7 +163,6 @@ ENGRAIN_NAMES = {
     "broadstonetoscano.com": "BROADSTONE TOSCANO",
     "elanmedcenter.com": "ELAN MED CENTER",
     "adenineapartments.com": "ADENINE APARTMENT HOMES",
-    "avenuesatcypress.com": "AVENUES AT CYPRESS",
     "brazosranch-apts.com": "BRAZOS RANCH APARTMENT HOMES",
     "thearborsofeulessapartments.com": "THE ARBORS",
     "devonnorthgate.com": "DEVON NORTHGATE",
@@ -181,8 +197,9 @@ ENGRAIN_NAMES = {
 # ══════════════════════════════════════════════════════════════════════════════
 
 NORMAL_URLS = [
+    # Entrata platform — moved from ENGRAIN_URLS 2026-08-18 (auto-detects M5/M7)
+    "https://www.avenuesatcypress.com/cypress/avenues-at-cypress/conventional/",
     # Model 3 — SPA hash-routing (#/)
-    "https://www.theirisliving.com/apartments/tx/san-antonio/floor-plans#/",
     "https://www.harperatthepark.com/apartments/tx/san-antonio/floor-plans#/",
     "https://www.sterlingplaceapartments.com/apartments/oh/columbus/floor-plans#/",
     "https://www.thevillasatwestroad.com/apartments/tx/houston/floor-plans#/",
@@ -236,7 +253,6 @@ NORMAL_URLS = [
     "https://www.waterfordatsummerpark.com/floorplans?utm_knock=g",
     "https://www.heatherridge.net/floorplans",
     "https://www.stonecanyonapts.com/floorplans",
-    "https://www.willowickapt.com/floorplans",
     "https://www.valricostationapartments.com/floorplans",
     "https://www.ardenwoodsapt.com/floorplans/",
     "https://www.windingcreekapts.com/floorplans/#floorplans",
@@ -252,6 +268,13 @@ NORMAL_URLS = [
     "https://www.lagunavistaapts.com/floorplans",
     "https://orostoneoak.securecafe.com/onlineleasing/mission-rock-residential/floorplans#/",
     "https://www.wolferunapartments.com/floorplans/",
+    # dwellat1600.com migrated off RealPage's OLE widget (#k=... URL, 404 now)
+    # to a RentCafe/Yardi floorplans grid with per-plan detail pages — same
+    # shape as the rest of this Model 4 block. Left model-undetected on
+    # purpose (see detect_model()'s /floorplans?(/|$) fallback) so
+    # detect_model_from_page() picks the right Model 4 vs 5 variant from the
+    # live DOM rather than being pinned again.
+    "https://www.dwellat1600.com/floorplans",
     # Model 15 — FloorPlansV3 CMS (div.floorplan-block expand)
     "https://villasatwaterchase.com/Floor-plans.aspx",
     # Model 13 — Catalina-style (floorplanDetailsBtn → table rows)
@@ -319,6 +342,11 @@ NORMAL_URLS = [
     "https://www.riverstonesa.com/san-antonio/riverstone-apartments/conventional/",
     "https://www.livecarmelcreekapts.com/houston/carmel-creek/conventional/",
     "https://www.cedarridgebaytown.com/baytown/cedar-ridge/conventional/",
+    # theirisliving.com replatformed (Jul 2026): the old /apartments/tx/...#/
+    # SPA URL now redirects to the homepage. The rebuilt Entrata site's own
+    # nav links Floor Plans to this /conventional/ path — same shape as the
+    # rest of this block, so page detection picks the right strategy.
+    "https://www.theirisliving.com/san-antonio/the-iris/conventional/",
     # Model 6 — single-page unit list (auto-detected by /models path)
     "https://www.strattonparkapt.com/models",
     "https://www.mosaicpasadena.com/models",
@@ -362,7 +390,6 @@ NORMAL_URLS = [
     "https://www.theconley.com/leasing/#k=71338",
     "https://www.waterfordtrailsliving.com/apply-now#k=39552",
     "https://www.championsparkhomes.com/content/apply?Search#k=38194",
-    "https://www.dwellat1600.com/floor-plans-leasing/#k=82254",
     "https://www.govillagesofwildwood.com/apartments/oh/fairfield/apply#k=96726",
     "https://9118645.onlineleasing.realpage.com/#k=71773",
     "https://8757588.onlineleasing.realpage.com/#k=14277",
@@ -375,6 +402,7 @@ NORMAL_URLS = [
 ]
 
 NORMAL_NAMES = {
+    "avenuesatcypress.com": "AVENUES AT CYPRESS",
     'harperatthepark': 'Harper at the Park',
     'sterlingplaceapartments': 'Sterling Place',
     'thevillasatwestroad': 'Villas at West Road',
@@ -492,3 +520,75 @@ def get_property_name(url: str) -> str:
             if key in url:
                 return name
     return urlparse(url).netloc.replace('www.', '').split('.')[0]
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# 🧪 TEST MODE  —  quick smoke test of the phase-1 → cleanup → phase-2 handoff
+# ══════════════════════════════════════════════════════════════════════════════
+# Set TEST_MODE = True to run only a handful of URLs per scraper (~3-4 min total)
+# instead of the full ~258. Use this to verify the Xvfb / make_driver fix without
+# paying for a full run. SET BACK TO False before scheduling production runs.
+#
+# The engrain URLs below are ones that succeeded in the last full run, so if the
+# engrain phase fails on them it points at the environment (driver/display), not
+# the site. The normal-layout URLs span a few different model types so we confirm
+# phase 2 actually starts a working driver after the inter-phase cleanup — the
+# exact thing that broke before.
+#
+# These overrides are intentionally placed at the END of the file so they replace
+# the full lists on import without disturbing them. Flip the flag back and the
+# originals are used unchanged.
+
+TEST_MODE = False   # diagnostic run config — SET BACK TO False before scheduling production
+
+if TEST_MODE:
+    import sys as _sys
+    # Complete failure set from the 2026-07-16 full run (7/84 engrain,
+    # 22/174 normal), plus one known-good control per phase so an
+    # environment-level breakage (driver/display/proxy) is distinguishable
+    # from per-site failures.
+    ENGRAIN_URLS = [
+        "https://callowayatlascolinas.com/floorplans/",              # CONTROL — passed every run today
+        # ── the 7 engrain failures ("0 units — no strategy matched") ──
+        "https://www.casaazultownhomes.com/availability",            # AppFolio, no sightmap (new URL Jul 2026)
+        "https://sightmap.com/embed/x1p8dmddvd6",                    # direct embed — ID possibly rotated
+        "https://www.akelius-properties.us/leander-park/floorplans", # RentCafe, map-view sightmap
+        "https://www.willowickapt.com/floorplans",                   # RentCafe + SightMap (new member Jul 2026)
+        "https://1368483.onlineleasing.realpage.com/#k=95236",       # RealPage OLE in engrain phase
+        "https://www.udr.com/dallas-apartments/farmers-branch/the-canal/apartments-pricing/interactive/#/?layers=0,1&beds=1,2",  # UDR interactive map
+        "https://www.theayvaapts.com/floorplans/#location",          # sightmap anchor page
+    ]
+    NORMAL_URLS = [
+        "https://www.montecitoapartmentsaustin.com/models",          # CONTROL — M6, passed every run today
+        # ── M14 RealPage cluster: iframe never mounts (15 sites) ──
+        "https://liveatjade.com/OnlineLeasing.aspx?oll-source-attribution=Google#k=45252",
+        "https://9118645.onlineleasing.realpage.com/#k=71773",
+        "https://9292335.onlineleasing.realpage.com/#k=78792",
+        "https://www.govillagesofwildwood.com/apartments/oh/fairfield/apply#k=96726",
+        "https://8754827.onlineleasing.realpage.com/#k=16392",
+        "https://www.waterfordtrailsliving.com/apply-now#k=39552",
+        "https://1737725.onlineleasing.realpage.com/#k=32900",
+        "https://9254794.onlineleasing.realpage.com/#k=34051",
+        "https://8757588.onlineleasing.realpage.com/#k=14277",
+        "https://7660225.onlineleasing.realpage.com/#k=93287",
+        "https://www.livebayvuetampa.com/apply-now/#k=22261",        # iframe mounted once → "no Available buttons"
+        "https://8105181.onlineleasing.realpage.com/#k=26251",
+        "https://www.theconley.com/leasing/#k=71338",
+        "https://9132387.onlineleasing.realpage.com/#k=29842",
+        "https://www.championsparkhomes.com/content/apply?Search#k=38194",
+        # ── M13 LiveBH: 0 plans since frontend redeploy ──
+        "https://livebh.com/apartments/parc-plaza-apartments/floor-plans/",
+        "https://livebh.com/apartments/riverhaus-creekside-apartments/floor-plans/",
+        # ── M6: page never renders (139-char body) ──
+        "https://www.mosaicpasadena.com/models",
+        # ── M5→M4: detail pages yield 0 despite "AVAILABLE" labels ──
+        "https://www.risefossilcreek.com/haltom-city/rise-fossil-creek/conventional/",
+        "https://www.thewestoverapts.com/floorplans",
+        # ── M10 apts247: runs clean, returns 0 ──
+        "https://www.windingcreekapts.com/floorplans/#floorplans",
+        # ── Chronic renderer timeouts through residential proxies ──
+        "https://www.maac.com/texas/houston/maa-ranchstone/",
+    ]
+    print(f"🧪 TEST_MODE ON — {len(ENGRAIN_URLS)} engrain + {len(NORMAL_URLS)} "
+          f"normal URLs (set TEST_MODE=False in site_urls.py for full run)",
+          file=_sys.stderr)

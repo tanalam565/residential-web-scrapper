@@ -1026,6 +1026,22 @@ def _scrape_model4(driver, url, prop, wid):
     # ── Initial page load ────────────────────────────────────────────────────
     _load_listing()
 
+    # ── Fast path: RentVision/custom "floorplans__*" cards render all plan data
+    #    (rent/sqft/beds/availability count) on the LISTING itself — no per-plan
+    #    click-through needed, and the click-through detail pages don't carry it.
+    #    If present, harvest them and return; skips the slow, failure-prone loop.
+    try:
+        _fp_cards = driver.find_elements(
+            By.CSS_SELECTOR, 'article.floorplans__floorplan, div.floorplans__floorplan')
+        if _fp_cards:
+            _listing_units = _extract_units_model4_detail(driver, {}, prop, url, wid)
+            if _listing_units:
+                dbg(wid, f"    Model 4 (listing floorplans__* cards): "
+                         f"{len(_listing_units)} plan-level rows — skipping click-through")
+                return _listing_units
+    except Exception:
+        pass
+
     # ── Collect plan metadata ONCE before any navigation ─────────────────────
     plans_meta = _collect_m4_plans_meta(driver, wid)
     plan_count = len(plans_meta)
@@ -1128,6 +1144,92 @@ def _extract_units_model4_detail(driver, plan_info, prop, url, wid):
     Also handles securecafe.com #availApts structure: span.fp-availApt-Num_* + span.fp-availAptPrice
     """
     units = []
+
+    # ── floorplans__* card pass (RentVision/custom CMS, e.g. thewestoverapts,
+    #    risefossilcreek) ────────────────────────────────────────────────────
+    # These sites render plan cards directly on the /floorplans listing as
+    # <article class="floorplans__floorplan"> with all data in attrs + child
+    # spans. There is NO per-unit list on the listing — availability is a COUNT
+    # ("15 Available") — so we emit ONE plan-level row per card (rent, sqft,
+    # beds/baths, count). Verified against live DOM 2026-07-16. Individual unit
+    # numbers live behind the RealPage widget / detail page, which is separately
+    # DataDome-gated; the plan-level row is the reliable signal here.
+    try:
+        cards = driver.find_elements(By.CSS_SELECTOR, 'article.floorplans__floorplan, div.floorplans__floorplan')
+        if cards:
+            fp_units = []
+            seen_fp = set()
+            for card in cards:
+                try:
+                    # model name
+                    model = ''
+                    for sel in ['.floorplans__floorplan-name', '[class*="floorplan-name"]']:
+                        els = card.find_elements(By.CSS_SELECTOR, sel)
+                        if els:
+                            model = safe_text(els[0]).strip()
+                            if model:
+                                break
+                    # beds / baths from the "1 BED • 1 Bath" type block
+                    beds = baths = ''
+                    type_els = card.find_elements(By.CSS_SELECTOR, '[class*="floorplan-type"]')
+                    type_txt = safe_text(type_els[0]) if type_els else ''
+                    _b = RE_BEDS.search(type_txt)
+                    _ba = RE_BATH.search(type_txt)
+                    if _b:  beds  = _b.group(1)
+                    if _ba: baths = _ba.group(1)
+                    # sqft
+                    sqft = ''
+                    sq_els = card.find_elements(By.CSS_SELECTOR, '[class*="floorplan-sqft"]')
+                    if sq_els:
+                        sqm = re.search(r'([\d,]+)', safe_text(sq_els[0]))
+                        if sqm:
+                            sqft = sqm.group(1).replace(',', '')
+                    # rent: prefer the effective/dynamic price span, then base-price attr
+                    rent = ''
+                    price_els = card.find_elements(By.CSS_SELECTOR, 'span[data-price]')
+                    for pe in price_els:
+                        cand = get_rent(safe_text(pe)) or get_rent(pe.get_attribute('data-price') or '')
+                        if cand:
+                            rent = cand
+                            break
+                    if not rent:
+                        bp = card.get_attribute('data-base-price') or ''
+                        if bp:
+                            rent = get_rent(bp) or (f"${int(float(bp)):,}" if bp.replace('.', '').isdigit() else '')
+                    # availability count → number of units available for this plan
+                    avail_count = card.get_attribute('data-units-available') or ''
+                    avail_txt = ''
+                    at_els = card.find_elements(By.CSS_SELECTOR, '[class*="availability-text"]')
+                    if at_els:
+                        avail_txt = safe_text(at_els[0]).strip()
+
+                    # Need at least a model or rent to be worth emitting
+                    if not (model or rent):
+                        continue
+                    key = f"{model}:{sqft}".lower()
+                    if key in seen_fp:
+                        continue
+                    seen_fp.add(key)
+
+                    fp_units.append(make_row({
+                        'apt_number':     f"{model} (plan)" if model else "plan",
+                        'model_number':   model,
+                        'beds':           beds  or plan_info.get('beds', ''),
+                        'baths':          baths or plan_info.get('baths', ''),
+                        'sqft':           sqft  or plan_info.get('sqft', ''),
+                        'available_date': '',
+                        'rent':           rent,
+                        'raw_text':       (f"{model} | {type_txt} | {sqft} SF | "
+                                           f"{avail_txt or avail_count} avail")[:300],
+                        'raw_amenities':  f"units_available={avail_count}",
+                    }, prop, '', url))
+                except Exception:
+                    continue
+            if fp_units:
+                dbg(wid, f"    [m4-fp-cards] {len(fp_units)} plan-level rows from floorplans__* cards")
+                return fp_units
+    except Exception:
+        pass
 
     # ── SecureCafe pass (orostoneoak.securecafe.com / RentCafe hosted portals) ─
     try:
@@ -1543,11 +1645,12 @@ def _scrape_model5(driver, url, prop, wid):
     wait_for_page_load(driver)
 
     # Scroll to bottom WITHOUT resetting to top — keeps all lazy-loaded tables rendered
-    last_h = driver.execute_script("return document.body.scrollHeight")
+    # (document.body null-guarded — same crash class as scroll_to_bottom, see crawler_helpers)
+    last_h = driver.execute_script("return document.body ? document.body.scrollHeight : 0")
     for _ in range(25):
-        driver.execute_script("window.scrollTo(0, document.body.scrollHeight)")
+        driver.execute_script("if (document.body) window.scrollTo(0, document.body.scrollHeight)")
         time.sleep(0.5)
-        new_h = driver.execute_script("return document.body.scrollHeight")
+        new_h = driver.execute_script("return document.body ? document.body.scrollHeight : 0")
         if new_h == last_h:
             break
         last_h = new_h
@@ -2098,7 +2201,22 @@ def _scrape_model6(driver, url, prop, wid):
             EC.presence_of_element_located((By.CSS_SELECTOR, "div.wrap-model-item"))
         )
     except Exception as e:
-        dbg(wid, f"  [M6] Timeout waiting for div.wrap-model-item: {e}")
+        # Distinguish "page rendered but zero cards" (likely genuine zero
+        # availability — e.g. mosaicpasadena.com, which 3rd-party listing
+        # sites also showed as fully unavailable in Jul 2026) from "page never
+        # rendered" (real load/selector failure). Same return either way;
+        # this only makes the run log diagnostic.
+        try:
+            body_len = len(driver.find_element(By.TAG_NAME, 'body').text or '')
+        except Exception:
+            body_len = -1
+        if body_len > 500:
+            dbg(wid, f"  [M6] No div.wrap-model-item cards but page rendered "
+                     f"({body_len} chars body) — likely zero units currently "
+                     f"available rather than a selector failure.")
+        else:
+            dbg(wid, f"  [M6] Timeout waiting for div.wrap-model-item "
+                     f"(body {body_len} chars — page may not have loaded): {e}")
         return units
 
     # ── Scroll to trigger Vue.js lazy rendering, then dismiss overlays ───────
@@ -2523,12 +2641,25 @@ def _scrape_model7(driver, url, prop, wid):
     dbg(wid, f"  [M7] {len(plan_meta)} plans with detail buttons")
 
     # ── Click each plan's detail button, scrape units, click back-btn ─────────
+    # consec_fail guards against a cascade: if the listing page stops coming
+    # back (seen live on theirisliving 2026-07-16: one plan's detail page had
+    # no back-btn, and every later iteration then timed out), abort the loop
+    # after 3 straight failures instead of burning ~30s per remaining plan.
     pi = 0
+    consec_fail = 0
+    total_fail = 0    # never resets — hard cap against a site that flaps
+    retried = set()   # plan indices already given one retry — never retry twice
     while pi < len(plan_meta):
         plan = plan_meta[pi]
+        advance = True         # set False to retry this same plan index once
+        detail_rendered = False  # True once the detail page showed >=1 unit card
         try:
-            # Re-find cards fresh — DOM is live after each back navigation
-            WebDriverWait(driver, 15).until(
+            # Re-find cards fresh — DOM is live after each back navigation.
+            # 30s (not 15): the 2026-07-16 test run showed the SPA regularly
+            # taking >15s to re-render fp-cards after a back-btn click, which
+            # made this wait time out and silently skip real plans (A2 lost
+            # its 2 units that way).
+            WebDriverWait(driver, 30).until(
                 EC.presence_of_element_located((By.CSS_SELECTOR, card_sel))
             )
             scroll_to_bottom(driver, pause=0.5)
@@ -2561,12 +2692,27 @@ def _scrape_model7(driver, url, prop, wid):
             time.sleep(random.uniform(3.5, 5.0))
             wait_for_page_load(driver)
             dismiss(driver)
+            # Wait for the detail page to actually render before querying it.
+            # The fixed sleep above is not always enough: in the 2026-07-16
+            # test run, plans B1–B4 reported "0 unit cards" AND a missing
+            # back-btn together — i.e. the SPA detail view simply hadn't
+            # mounted yet (B1 had 3 real units in the previous run). Either
+            # .unit-card or a.back-btn appearing means the view is mounted;
+            # a genuinely empty plan still renders its back button.
+            try:
+                WebDriverWait(driver, 25).until(
+                    lambda d: d.find_elements(By.CSS_SELECTOR, ".unit-card")
+                           or d.find_elements(By.CSS_SELECTOR, "a.back-btn")
+                )
+            except Exception:
+                pass  # fall through — the scrape below reports what it finds
             # Units are below the fold (~1735 px) so a full scroll is required
             scroll_to_bottom(driver, pause=0.8)
             time.sleep(0.5)
 
             # ── Scrape unit cards on detail page ──────────────────────────────
             unit_cards = driver.find_elements(By.CSS_SELECTOR, ".unit-card")
+            detail_rendered = len(unit_cards) > 0
             dbg(wid, f"  [M7] {len(unit_cards)} unit cards found for {plan_label}")
 
             for uc in unit_cards:
@@ -2638,8 +2784,17 @@ def _scrape_model7(driver, url, prop, wid):
                 except Exception as e:
                     dbg(wid, f"  [M7] unit card error: {e}")
 
+            consec_fail = 0  # reached end of scrape without a page-level error
+
         except Exception as e:
-            dbg(wid, f"  [M7] plan {pi} click/scrape error: {e}")
+            consec_fail += 1
+            total_fail += 1
+            dbg(wid, f"  [M7] plan {pi+1} click/scrape error "
+                     f"({consec_fail} consecutive, {total_fail} total): {e}")
+            if pi not in retried:
+                retried.add(pi)
+                advance = False
+                dbg(wid, f"  [M7] plan {pi+1} will be retried once after recovery")
 
         # ── Navigate back via a.back-btn — do NOT use driver.back() ───────────
         # The back button's href points directly to the listing page; clicking it
@@ -2656,12 +2811,52 @@ def _scrape_model7(driver, url, prop, wid):
             dbg(wid, f"  [M7] plan {pi+1} — back-btn clicked, listing page restored")
         except Exception as e:
             dbg(wid, f"  [M7] a.back-btn not found on plan {pi+1}: {e} — reloading listing URL")
+            # 0 unit cards + no back-btn together means the detail view never
+            # mounted (a genuinely empty plan still renders its back button) —
+            # the plan's real units were never seen, so retry it once.
+            if not detail_rendered and pi not in retried:
+                retried.add(pi)
+                advance = False
+                dbg(wid, f"  [M7] plan {pi+1} detail never rendered — retrying once after reload")
             driver.get(url)
             time.sleep(random.uniform(3.0, 4.5))
             wait_for_page_load(driver)
             dismiss(driver)
+            # The Entrata nexus_v2 SPA can take 20s+ to render fp-cards after
+            # a hard reload (observed ~22s on theirisliving through the
+            # residential proxy) — far longer than the loop's 15s presence
+            # wait. Without this longer wait the next iteration times out on
+            # a still-loading page, its back-btn wait also fails, and every
+            # remaining plan cascades the same way. Wait here until the
+            # listing is genuinely back before continuing.
+            try:
+                WebDriverWait(driver, 45).until(
+                    EC.presence_of_element_located((By.CSS_SELECTOR, card_sel))
+                )
+                scroll_to_bottom(driver, pause=0.5)
+                dismiss(driver)
+                # Recovery clears the failure streak: in the 2026-07-16 run 3
+                # the site stalled ~2 min (likely nav throttling), the final
+                # reload DID re-render, and the breaker still tripped on the
+                # stale count — abandoning 13 healthy plans right after the
+                # page came back. total_fail (never reset) remains the guard
+                # against a site that flaps forever.
+                consec_fail = 0
+                dbg(wid, f"  [M7] listing re-rendered after reload — resuming")
+            except Exception:
+                consec_fail += 1
+                total_fail += 1
+                dbg(wid, f"  [M7] listing did NOT re-render within 45s after "
+                         f"reload ({consec_fail} consecutive, {total_fail} total)")
 
-        pi += 1
+        if consec_fail >= 3 or total_fail >= 8:
+            dbg(wid, f"  [M7] aborting ({consec_fail} consecutive / "
+                     f"{total_fail} total failures) — returning "
+                     f"{len(units)} units collected so far")
+            break
+
+        if advance:
+            pi += 1
 
     dbg(wid, f"  [M7] done — {len(units)} units total")
     return units
@@ -3386,6 +3581,52 @@ def _scrape_livebh(driver, url, prop, wid):
         dbg(wid, f"    Card collection error: {e}")
 
     dbg(wid, f"    Found {len(plans)} available plans")
+
+    # ── Fallback (LiveBH frontend redeploy, ~Jul 2026) ────────────────────────
+    # The class-based selector above (Vuetify utility classes) matched nothing
+    # on riverhaus-creekside across 5 straight attempts while a manual browser
+    # check showed plan cards present ("available units: 5+"), i.e. the site
+    # shipped a UI update that reshuffled classes. Plan-detail links are the
+    # stable structure: every card links to a sub-path of the listing URL
+    # (<listing>/<plan-slug>). Collect by href pattern instead — immune to
+    # class churn. Names/specs get refined from each detail page's h1 anyway.
+    if not plans:
+        try:
+            base = list_url.split('#')[0].split('?')[0].rstrip('/')
+            seen_hrefs = set()
+            for a in driver.find_elements(By.CSS_SELECTOR, "a[href*='floor-plans']"):
+                href = (a.get_attribute('href') or '').split('#')[0].split('?')[0].rstrip('/')
+                # Must be a strict sub-path of the listing page (a plan detail),
+                # not the listing itself, a breadcrumb, or another property.
+                if not href or not href.startswith(base + '/') or href in seen_hrefs:
+                    continue
+                seen_hrefs.add(href)
+                card_text = safe_text(a)
+                if re.search(r'available\s+units\s*:\s*0\b', card_text, re.I):
+                    continue
+                b  = RE_BEDS.search(card_text)
+                ba = RE_BATH.search(card_text)
+                sq = RE_SQFT.search(card_text)
+                plan_name = ''
+                for line in card_text.split('\n'):
+                    line = line.strip()
+                    if line and len(line) <= 50 and '$' not in line \
+                            and not re.search(r'\d\s*(Bed|Bath|Sq)', line, re.I) \
+                            and 'available' not in line.lower():
+                        plan_name = line
+                        break
+                plans.append({
+                    'href':  href,
+                    'model': plan_name,
+                    'beds':  b.group(1)  if b  else '',
+                    'baths': ba.group(1) if ba else '',
+                    'sqft':  sq.group(1).replace(',', '') if sq else '',
+                })
+            if plans:
+                dbg(wid, f"    Found {len(plans)} plans via href-pattern fallback")
+        except Exception as e:
+            dbg(wid, f"    Href-fallback collection error: {e}")
+
     if not plans:
         return []
 
@@ -4164,6 +4405,60 @@ def _scrape_model15(driver, url, prop, wid):
 # MODEL 14 — RealPage leasing widget (iframe#rp-leasing-widget)
 # ══════════════════════════════════════════════════════════════════════════════
 
+def _dismiss_pre_widget_gate(driver, wid, max_attempts=3):
+    """Some properties place a fraud-prevention / consent interstitial in the
+    main document in front of the RealPage widget — e.g. RentVision's "Agree
+    to Move Forward" step, or a SNAPPT/VERO disclaimer with an accept button —
+    and iframe#rp-leasing-widget never mounts until it's clicked through.
+
+    This was previously misdiagnosed as RealPage's WAF blocking the proxy
+    pool, but that theory doesn't survive championsparkhomes.com — this
+    file's own canonical "known-good" example — failing the exact same way:
+    a WAF singling out RealPage's own reference site makes no sense, while a
+    newly-added consent gate on that property does.
+
+    Runs in the main document, before switching into any iframe. Clicks up
+    to `max_attempts` matching buttons in sequence (a couple of properties
+    chain a "review criteria" step and a separate "agree" step). If nothing
+    matches, this is a silent no-op and the normal iframe wait proceeds
+    exactly as before — sites with no gate are unaffected."""
+    GATE_XPATH = (
+        ".//*[self::button or self::a or self::input[@type='submit' or @type='button']]"
+        "[contains(translate(normalize-space(.), "
+        "'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz'), 'agree')"
+        " or contains(translate(normalize-space(.), "
+        "'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz'), 'accept')"
+        " or contains(translate(normalize-space(.), "
+        "'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz'), 'acknowledge')"
+        " or contains(translate(normalize-space(.), "
+        "'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz'), 'move forward')"
+        " or contains(translate(normalize-space(.), "
+        "'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz'), 'continue')"
+        # RealPage OLE "Welcome To Online Leasing" interstitial: a "Start" button
+        # sits in front of the floor-plan list on the #OllrDiv / #ollWidget
+        # variants. Match it by exact word so we don't catch "Get Started Now"
+        # style CTAs elsewhere — normalize-space(.)='start' is the widget's button.
+        " or translate(normalize-space(.), "
+        "'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz')='start'"
+        " or translate(normalize-space(.), "
+        "'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz')='get started']"
+    )
+    for attempt in range(max_attempts):
+        try:
+            candidates = driver.find_elements(By.XPATH, GATE_XPATH)
+            clickable = [b for b in candidates if b.is_displayed() and b.is_enabled()]
+            if not clickable:
+                return
+            dbg(wid, f"    [M14] Pre-widget gate detected "
+                      f"({safe_text(clickable[0])[:40]!r}) — clicking through "
+                      f"(attempt {attempt + 1}/{max_attempts})")
+            js_click(driver, clickable[0])
+            time.sleep(1.5)
+        except Exception as e:
+            dbg(wid, f"    [M14] Gate-dismiss attempt {attempt + 1} error (non-fatal): {e}")
+            return
+
+
 def _scrape_model14(driver, url, prop, wid):
     """
     Model 14 — RealPage leasing widget embedded in iframe#rp-leasing-widget.
@@ -4188,13 +4483,78 @@ def _scrape_model14(driver, url, prop, wid):
 
     wait = WebDriverWait(driver, 35)
 
-    # ── Step 1: Enter iframe ──────────────────────────────────────────────────
-    try:
-        wait.until(EC.frame_to_be_available_and_switch_to_it(
-            (By.CSS_SELECTOR, "iframe#rp-leasing-widget")))
-        dbg(wid, "    ✓ Switched into iframe#rp-leasing-widget")
-    except Exception as e:
-        dbg(wid, f"    ❌ iframe not found: {e}")
+    # ── Step 0: Dismiss any pre-widget consent/fraud-prevention gate ────────
+    _dismiss_pre_widget_gate(driver, wid)
+
+    # ── Step 1: Locate the widget mount, then enter it ────────────────────────
+    # RealPage OLE mounts its leasing UI in one of THREE ways depending on how
+    # the property embeds it (all verified live 2026-07-16):
+    #   (a) iframe#rp-leasing-widget      — must switch_to.frame() then scrape
+    #   (b) div#OllrDiv  (bare *.onlineleasing.realpage.com hosts)  — mounts
+    #       inline in the MAIN document; NO iframe ever appears
+    #   (c) div#ollWidget (property-hosted, e.g. championsparkhomes) — also inline
+    # The old code waited only for (a) and returned [] on the div variants, which
+    # is why ~16 RealPage URLs scored zero. The rendered UI is identical across
+    # all three (same "(N) Available" cards, same #footer-back-button detail
+    # pages) — the ONLY difference is whether we must enter an iframe first.
+    #
+    # Strategy: poll for whichever mount appears + actually populates (the widget
+    # injects content asynchronously after an XHR, so "element present" isn't
+    # enough — we wait until it has real child content). If it's the iframe,
+    # switch in. Otherwise stay in the main document. Either way Steps 2-4 below
+    # run unchanged in the active context.
+    IFRAME_SEL = "iframe#rp-leasing-widget"
+    DIV_MOUNTS = ("div#OllrDiv", "div#ollWidget")
+
+    def _widget_ready():
+        """Return 'iframe' | 'div' | None. 'div' only once the container has
+        hydrated (non-trivial child content), so we don't proceed into an
+        empty shell that the XHR hasn't filled yet."""
+        if driver.find_elements(By.CSS_SELECTOR, IFRAME_SEL):
+            return 'iframe'
+        for sel in DIV_MOUNTS:
+            for el in driver.find_elements(By.CSS_SELECTOR, sel):
+                try:
+                    # innerText length is a reliable "has it hydrated" signal —
+                    # the empty <div id="OllrDiv"></div> shell has ~0 chars.
+                    txt = driver.execute_script(
+                        "return (arguments[0].innerText || '').trim();", el)
+                    if txt and len(txt) > 40:
+                        return 'div'
+                except Exception:
+                    continue
+        return None
+
+    mount = None
+    deadline = time.time() + 35
+    while time.time() < deadline:
+        mount = _widget_ready()
+        if mount:
+            break
+        # A late-appearing consent/Start gate can block hydration — retry dismiss.
+        _dismiss_pre_widget_gate(driver, wid, max_attempts=1)
+        time.sleep(1.0)
+
+    if mount == 'iframe':
+        try:
+            wait.until(EC.frame_to_be_available_and_switch_to_it(
+                (By.CSS_SELECTOR, IFRAME_SEL)))
+            dbg(wid, "    ✓ Switched into iframe#rp-leasing-widget")
+        except Exception as e:
+            dbg(wid, f"    ❌ iframe present but switch failed: {e}")
+            return []
+    elif mount == 'div':
+        # Inline mount — do NOT switch frame; scrape the main document directly.
+        dbg(wid, "    ✓ Widget mounted inline (div#OllrDiv/#ollWidget) — "
+                 "scraping in main document")
+    else:
+        # RealPage's OLE widget never populated within the timeout. Observed in
+        # production this is almost always RealPage's own client-side failure
+        # ("Unable to load widget — there was an issue while loading."), not an
+        # anti-bot block: it recurs identically across fresh proxy IPs. Return
+        # empty and let the phase-level retry pass handle it like any other zero.
+        dbg(wid, "    ❌ RealPage widget did not load (no iframe / OllrDiv / ollWidget "
+                 "populated within 35s) — returning 0 units")
         return []
 
     # ── Step 2: Wait for plan cards to render ────────────────────────────────
@@ -4203,7 +4563,11 @@ def _scrape_model14(driver, url, prop, wid):
         wait.until(EC.presence_of_element_located((By.XPATH, AVAIL_XPATH)))
         time.sleep(1.5)
     except Exception:
-        dbg(wid, "    ⚠️ No Available buttons found — returning empty")
+        # Widget mount appeared but the plan/unit cards never rendered — the
+        # widget loaded its shell then errored fetching inventory. Treat as a
+        # normal zero-result; the phase-level retry will re-attempt.
+        dbg(wid, "    ❌ RealPage widget loaded but no available-unit cards rendered "
+                 "— returning 0 units")
         driver.switch_to.default_content()
         return []
 
@@ -4410,6 +4774,48 @@ def _scrape_model14(driver, url, prop, wid):
             break
 
     driver.switch_to.default_content()
+
+    # ── Fallback: click-through detail flow produced nothing ─────────────────
+    # The per-plan detail navigation keys on #footer-back-button. If a mount
+    # variant renders the plan list but not that same detail flow, the loop
+    # above yields 0 units. Rather than return empty, salvage plan-level rows
+    # from the card snapshots we already captured (model, beds, baths, sqft,
+    # starting rent) so the property still contributes data. These are
+    # plan-level (not per-apartment) rows — flagged via apt_number so downstream
+    # can tell them apart from full unit-level extractions.
+    if not all_units and plan_card_texts:
+        dbg(wid, f"  [M14] detail flow yielded 0 — salvaging {len(plan_card_texts)} "
+                 f"plan-level rows from card snapshots")
+        for card_text in plan_card_texts:
+            if not card_text:
+                continue
+            first_line = card_text.strip().split('\n')[0].strip()
+            model_num = (first_line if first_line and len(first_line) <= 20
+                         and '$' not in first_line and 'available' not in first_line.lower()
+                         else '')
+            _b  = re.search(RE_BEDS, card_text)
+            _ba = re.search(RE_BATH, card_text)
+            _sq = re.search(_RE_SQFT_M14, card_text)
+            _avail_m = re.search(r'\((\d+)\)\s*Available', card_text)
+            rent = get_rent(card_text)
+            if not (model_num or rent or (_sq and _sq.group(1))):
+                continue
+            key = f"plan:{model_num}:{_sq.group(1) if _sq else ''}".lower()
+            if key in seen_apts:
+                continue
+            seen_apts.add(key)
+            all_units.append(make_row({
+                'apt_number':     f"{model_num} (plan)" if model_num else "plan",
+                'model_number':   model_num,
+                'beds':           _b.group(1) if _b else '',
+                'baths':          _ba.group(1) if _ba else '',
+                'sqft':           _sq.group(1).replace(',', '') if _sq else '',
+                'available_date': '',
+                'rent':           rent,
+                'raw_text':       card_text[:200],
+                'raw_amenities':  '',
+            }, prop, '', url))
+
     dbg(wid, f"  [M14] done — {len(all_units)} units total")
     return all_units
 
@@ -4429,8 +4835,6 @@ def detect_model(url):
     if 'championsparkhomes.com' in url_lower:
         return 14
     if 'londonbelle-apartments.com' in url_lower:
-        return 14
-    if 'dwellat1600.com' in url_lower:
         return 14
     if 'sanremo-houston.com' in url_lower:
         return 14
@@ -5177,6 +5581,22 @@ def _send_notification(critical_urls):
         print(f"   ❌ {url}  ({days} days)", flush=True)
 
 
+INCREMENTAL_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'incremental_units.jsonl')
+
+def _append_incremental(r):
+    """Append this URL's units to the shared JSONL file the instant they're
+    scraped, so main.py can push them to the Apify dataset mid-run instead
+    of only after the whole pipeline finishes."""
+    units = (r or {}).get('units') or []
+    if not units:
+        return
+    try:
+        with open(INCREMENTAL_FILE, 'a', encoding='utf-8') as f:
+            for u in units:
+                f.write(json.dumps(u) + '\n')
+    except Exception:
+        pass
+
 def _run_batch(urls, nw, headless, t0, forced_model=None):
     # Prune against ALL known URLs (not just this batch) so single-URL runs don't
     # delete every other entry from the cache file.
@@ -5203,6 +5623,7 @@ def _run_batch(urls, nw, headless, t0, forced_model=None):
             r = q.get(timeout=1)
             results.append(r)
             _apply_cache(r)
+            if r: _append_incremental(r)
             n = len(r.get('units', []))
             site = r['url'].split('/')[2].replace('www.', '')
             bw = _fmt_bytes(r.get('bytes_used', 0))
@@ -5216,12 +5637,17 @@ def _run_batch(urls, nw, headless, t0, forced_model=None):
     while True:
         try:
             r = q.get_nowait()
+            if r is None:
+                continue
             results.append(r)
             _apply_cache(r)
+            _append_incremental(r)
         except Exception:
             break
     for p in ps:
         p.join()
+    # Guard: a worker can queue None on pathological exits — drop them first
+    results = [r for r in results if r]
     # Safety net: if a worker process crashed hard it may not have queued all its URLs
     seen = {r['url'] for r in results}
     for url in urls:
@@ -5330,6 +5756,11 @@ def main():
             break
         print(f"\n🔄 Retry {attempt}/{args.retries}: {len(failed_urls)} failed URLs — waiting {args.retry_delay}s for rate limits to reset...", flush=True)
         time.sleep(args.retry_delay)
+        # Hybrid proxy mode: enable the standby proxy list for retry passes only
+        if os.environ.get('PROXY_RETRY_ACTIVE') != '1' and os.path.exists(
+                os.path.join(os.path.dirname(os.path.abspath(__file__)), 'proxy_list_retry.txt')):
+            os.environ['PROXY_RETRY_ACTIVE'] = '1'
+            print('🔀 Hybrid mode: enabling proxy list for retry passes', flush=True)
         retry_nw = min(nw, len(failed_urls))
         retry_results = _run_batch(failed_urls, retry_nw, args.headless, t0, forced_model=args.model)
         retry_map = {r['url']: r for r in retry_results}
@@ -5359,4 +5790,3 @@ def main():
 
 if __name__ == '__main__':
     main()
-    

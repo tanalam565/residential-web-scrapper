@@ -64,7 +64,8 @@ RE_ADDRESS = re.compile(r',\s*[A-Z]{2}\s+\d{5}', re.I)
 
 _PROMO_LEADING_NOISE = re.compile(
     r'^(?:skip\s+to\s+(?:main\s+)?content|[×✕]\s*|\*\s*required\s+field|'
-    r'close\s+(?:home\s+)?|\bx\b\s+|___+\s*|#info-svg\{[^}]*\}\s*)\s*',
+    r'close\s+(?:home\s+)?|\bx\b\s+|___+\s*|#info-svg\{[^}]*\}\s*|'
+    r'sorry!?\s*nothing\s+matches\s+those\s+filters\.?\s*)\s*',
     re.I
 )
 _PROMO_TRAILING_NOISE = re.compile(
@@ -83,6 +84,8 @@ _PROMO_TRAILING_NOISE = re.compile(
     r'Menu\b\s+[A-Z]{2}|'
     r'Apply\s*Now\s*No\s*Thanks|'
     r'Name:\s*\*\s*Email:\s*\*|'
+    r'Select\s+Language\b|'
+    r'\.[\w#][\w#.,>\s-]*\{[^{}]*\}|'
     r'VIEW\s+FLOOR\s+PLANS?\b|BOOK\s+A\s+TOUR\b|'
     r'\(\d{3}\)\s*\d{3}[.\-\s]\d{4}|\d{3}[.\-\s]\d{3}[.\-\s]\d{4}'
     r').*$',
@@ -292,63 +295,68 @@ _CDP_BLOCKED_URLS = [
 
 
 def make_driver(headless=False, proxy_port=None):
+    """SINGLE shared driver factory for BOTH scrapers (engrain_harvester and
+    unit_crawler). engrain_harvester imports this instead of defining its own.
+
+    This body is the construction that was PROVEN to work on Chrome 150 in
+    production (engrain phase: 77/83 full run, 3/3 test). An earlier divergent
+    copy in this file added `page_load_strategy='eager'` and an immediate
+    `execute_script("return 1")` right after Driver() — under UC mode that
+    combination triggered 'Runtime.evaluate wasn't found' and killed the entire
+    unit_crawler phase (0/175) while engrain, using the version below, worked
+    fine. The two copies had silently drifted; consolidating to one prevents
+    that whole class of bug. Keep the two scrapers on THIS one function."""
+    import platform
+    is_linux = platform.system() == 'Linux'
+    extra = (
+        '--disable-dev-shm-usage,'
+        '--disable-extensions,'
+        '--no-first-run,'
+        '--disable-background-networking,'
+        '--disable-default-apps,'
+        '--mute-audio,'
+        '--disable-sync,'
+        '--disable-translate,'
+        '--disable-background-timer-throttling,'
+        '--disable-renderer-backgrounding,'
+        '--disable-backgrounding-occluded-windows,'
+        '--disable-remote-fonts,'
+        '--disable-webgl,'
+        '--disk-cache-size=67108864,'
+        '--media-cache-size=1,'
+        '--disable-component-update,'
+        '--disable-breakpad,'
+        '--disable-domain-reliability,'
+        '--disable-speculative-preconnect,'
+        '--metrics-recording-only,'
+        '--disable-back-forward-cache,'
+        '--safebrowsing-disable-auto-update,'
+        '--disable-component-extensions-with-background-pages,'
+        '--blink-settings=imagesEnabled=false,'
+        '--disable-features=PrefetchPrivacyChanges,Prerender2,SpeculationRulesPrefetchFuture,SpeculationRulesPrefetchProxy'
+    )
+    if proxy_port:
+        extra += f',--proxy-server=127.0.0.1:{proxy_port}'
+    last_err = None
     for attempt in range(3):
+        d = None
         try:
-            base_args = (
-                "--disable-dev-shm-usage,"
-                "--disable-background-networking,"
-                "--disable-background-timer-throttling,"
-                "--disable-backgrounding-occluded-windows,"
-                "--disable-renderer-backgrounding,"
-                "--disable-hang-monitor,"
-                "--disable-prompt-on-repost,"
-                "--disable-sync,"
-                "--no-first-run,"
-                "--mute-audio,"
-                "--disable-client-side-phishing-detection,"
-                "--disable-ipc-flooding-protection,"
-                "--disable-remote-fonts,"
-                "--disable-webgl,"
-                "--disable-webgl2,"
-                "--disable-accelerated-2d-canvas,"
-                "--no-pings,"
-                "--disable-notifications,"
-                "--disable-speech-api,"
-                "--disk-cache-size=67108864,"
-                "--media-cache-size=1,"
-                "--disable-component-update,"
-                "--disable-breakpad,"
-                "--disable-domain-reliability,"
-                "--disable-speculative-preconnect,"
-                "--metrics-recording-only,"
-                "--disable-back-forward-cache,"
-                "--safebrowsing-disable-auto-update,"
-                "--disable-component-extensions-with-background-pages,"
-                "--blink-settings=imagesEnabled=false,"
-                "--disable-features=TranslateUI,MediaRouter,OptimizationHints,"
-                "NetworkTimeServiceQuerying,PrefetchPrivacyChanges,"
-                "Prerender2,SpeculationRulesPrefetchFuture,SpeculationRulesPrefetchProxy"
-            )
-            if proxy_port:
-                base_args += f",--proxy-server=127.0.0.1:{proxy_port}"
             d = Driver(
                 uc=True, headless2=headless, disable_csp=True,
-                no_sandbox=True, disable_gpu=headless,
-                chromium_arg=base_args,
-                page_load_strategy='eager',
+                no_sandbox=is_linux,
+                disable_gpu=headless,
+                chromium_arg=extra,
             )
-            d.execute_script("return 1")
+            # NOTE: deliberately NO page_load_strategy='eager' and NO immediate
+            # execute_script() here — both broke UC mode on Chrome 150. The CDP
+            # block below is wrapped in try/except so a hiccup there is non-fatal.
             try:
                 d.execute_cdp_cmd("Network.enable", {})
                 d.execute_cdp_cmd("Network.setBlockedURLs", {"urls": _CDP_BLOCKED_URLS})
-                # Keep disk cache active (UC mode can silently disable it)
                 d.execute_cdp_cmd("Network.setCacheDisabled", {"cacheDisabled": False})
-                # Service workers in SPAs re-fetch resources on every nav even when cached
                 d.execute_cdp_cmd("Network.setBypassServiceWorker", {"bypass": True})
-                # zstd (Chrome 123+) compresses JSON payloads 10-15% better than brotli
                 d.execute_cdp_cmd("Network.setExtraHTTPHeaders",
                                   {"headers": {"Accept-Encoding": "br, zstd, gzip"}})
-                # Kill prefetch/preload hints before they fire on every page
                 d.execute_cdp_cmd("Page.addScriptToEvaluateOnNewDocument", {"source": (
                     "(function(){"
                     "var o=new MutationObserver(function(m){"
@@ -364,11 +372,20 @@ def make_driver(headless=False, proxy_port=None):
             except Exception:
                 pass
             if not headless:
-                d.maximize_window()
+                try: d.maximize_window()
+                except Exception: pass
             d.set_window_size(1920, 1080)
             d.set_page_load_timeout(45)
             return d
         except Exception as e:
+            last_err = e
+            # Tear down a half-initialized driver so a failed attempt doesn't
+            # leak a Chrome/chromedriver process.
+            try:
+                if d is not None:
+                    d.quit()
+            except Exception:
+                pass
             if attempt == 2:
                 raise
             time.sleep(3 if attempt == 0 else 8)
@@ -460,11 +477,16 @@ def _fmt_bytes(n):
 
 
 def scroll_to_bottom(driver, pause=0.5):
-    last_height = driver.execute_script("return document.body.scrollHeight;")
+    # document.body can be null mid-navigation or on error/empty documents
+    # (seen live on risefossilcreek.com's Model 4 fallback) — guard every read
+    # so a bad moment degrades to "no scroll" instead of crashing the strategy.
+    _H = "return document.body ? document.body.scrollHeight : 0;"
+    _SCROLL = "if (document.body) window.scrollTo(0, document.body.scrollHeight);"
+    last_height = driver.execute_script(_H)
     for _ in range(20):
-        driver.execute_script("window.scrollTo(0, document.body.scrollHeight);")
+        driver.execute_script(_SCROLL)
         time.sleep(pause)
-        new_height = driver.execute_script("return document.body.scrollHeight;")
+        new_height = driver.execute_script(_H)
         if new_height == last_height:
             break
         last_height = new_height
@@ -651,8 +673,54 @@ def _marker_flags(model, *parts):
     }
 
 
+_RE_VALID_APT_TOKEN = re.compile(
+    r'^#?[A-Za-z]{0,3}\d{1,5}[A-Za-z]{0,3}(?:[-_]\d{1,5}[A-Za-z]?)?$')
+
+
+def _repair_malformed_apt(apt, model, rent):
+    """Repair apt_number values that captured a text block instead of a unit
+    number — price lines ("Prices Starting at $1,118 Details"), expanded
+    lease-term pricing panels ("Unit Term Pricing - 1208\\n8 Month $1,106..."),
+    or unit numbers with button labels glued on ("1525\\nView Unit Tour").
+    Verified against the 2026-08-18 production dataset: 143 rows across the
+    RentVision/RRAC site families had one of these shapes.
+
+    Strictly conditional: a value only counts as malformed if it contains a
+    newline or '$', or is longer than 24 chars — no legitimate unit number in
+    5,546 production rows trips any of those, so clean rows pass untouched.
+
+    Returns (apt, rent): rent is backfilled from the blob when the row had
+    none (the blob is where the price was trapped). When no unit number
+    exists anywhere in the text, the row is a floorplan-level card — apt
+    becomes "<model> (plan)", the same convention Model 14 already uses."""
+    apt = str(apt or '').strip()
+    if not apt or not ('\n' in apt or '$' in apt or len(apt) > 24):
+        return apt, rent
+    original = apt
+    if not rent:
+        rent = get_rent(original)
+    m = re.search(r'Unit\s+Term\s+Pricing\s*[-–]\s*#?\s*'
+                  r'([A-Za-z]{0,3}\d{1,5}[A-Za-z]{0,3})', original, re.I)
+    if m:
+        return m.group(1), rent
+    first = original.split('\n')[0].strip().lstrip('#').strip()
+    if _RE_VALID_APT_TOKEN.match(first):
+        return first, rent
+    model = str(model or '').strip()
+    if model and '\n' not in model and '$' not in model and len(model) <= 40:
+        return f"{model} (plan)", rent
+    return original, rent
+
+
 def make_row(d, prop, floor, url):
     d = dict(d)
+
+    # ── apt_number: repair blob captures before any other processing ─────────
+    _apt_fixed, _rent_fixed = _repair_malformed_apt(
+        d.get('apt_number', ''), d.get('model_number', ''), d.get('rent', ''))
+    d['apt_number'] = _apt_fixed
+    if _rent_fixed and not d.get('rent'):
+        d['rent'] = _rent_fixed
 
     # ── apt_number ────────────────────────────────────────────────────────────
     apt = re.sub(r'^(?:APT|Apt|apt|#|Apartment\s*#?:?\s*|Unit\s*#?:?\s*)\s*', '', str(d.get('apt_number', ''))).strip().lstrip('#').strip()

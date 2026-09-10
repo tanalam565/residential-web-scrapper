@@ -1,0 +1,15 @@
+# Apify stack pinned to a mutually-compatible set. The newest pydantic (2.11+)
+# turns "default + default_factory" into a hard TypeError, which breaks the
+# crawlee version that apify 2.x depends on; the newest browserforge likewise
+# drifted away from crawlee 0.6.x. Pinning all four keeps a rebuild from
+# silently pulling an incompatible combination again. Verified: `from apify
+# import Actor` imports cleanly with this set.
+apify==2.7.3
+crawlee==0.6.12
+pydantic>=2.10,<2.11
+browserforge==1.2.3
+
+# Scraper stack — seleniumbase pinned for Chrome 150 UC-mode support.
+seleniumbase==4.51.1
+pandas>=2.0,<3.0
+requests>=2.31,<3.0

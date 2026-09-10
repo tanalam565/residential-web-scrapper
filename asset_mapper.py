@@ -35,7 +35,7 @@ COMP_MAP = {
     ],
     'Arbor Village': [
         ('Rainy Meadows', 'https://www.rainymeadows.com/floorplans/#location'),
-        ('Casa Azul Townhomes', 'https://www.casaazultownhomes.com/floorplans/#location'),
+        ('Casa Azul Townhomes', 'https://www.casaazultownhomes.com/availability'),
         ('The Ludington', ''),
     ],
     'Arbors of Dublin': [
@@ -182,7 +182,7 @@ COMP_MAP = {
         ('Riverstone', 'https://www.riverstonesa.com/san-antonio/riverstone-apartments/conventional/'),
         ('Wolfe Run', 'https://www.wolferunapartments.com/floorplans/'),
         ('Spice Creek', ''),
-        ('Iris, The', 'https://www.theirisliving.com/apartments/tx/san-antonio/floor-plans#/'),
+        ('Iris, The', 'https://www.theirisliving.com/san-antonio/the-iris/conventional/'),
         ('The Fredd Townhomes', 'https://www.thefreddapts.com/apartments/tx/san-antonio/floor-plans#/'),
     ],
     'High Point Village': [
@@ -294,7 +294,7 @@ COMP_MAP = {
     'Pepper Tree': [
         ('Huntington', ''),
         ('Redstone', ''),
-        ('Dwell @ 1600', 'https://www.dwellat1600.com/floor-plans-leasing/#k=82254'),
+        ('Dwell @ 1600', 'https://www.dwellat1600.com/floorplans'),
         ('Parkway Circle', ''),
     ],
     'Pirates Landing': [

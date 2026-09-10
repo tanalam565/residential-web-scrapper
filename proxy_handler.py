@@ -330,12 +330,20 @@ class ProxyPool:
     # ── Loaders ───────────────────────────────────────────────────────────────
 
     def _load_proxies(self) -> list[dict]:
-        if not os.path.exists(PROXY_FILE):
-            print('⚠️  proxy_list.txt not found — running without proxies')
-            return []
-        with open(PROXY_FILE) as f:
+        path = PROXY_FILE
+        if not os.path.exists(path):
+            # Hybrid mode: main.py stages the proxy list as proxy_list_retry.txt.
+            # The scrapers set PROXY_RETRY_ACTIVE=1 before spawning retry-pass
+            # workers, so pass 1 runs direct and only retries use the proxy.
+            retry_file = os.path.join(_DIR, 'proxy_list_retry.txt')
+            if os.environ.get('PROXY_RETRY_ACTIVE') == '1' and os.path.exists(retry_file):
+                path = retry_file
+            else:
+                print('⚠️  proxy_list.txt not found — running without proxies')
+                return []
+        with open(path) as f:
             proxies = _parse_proxies(f.readlines())
-        print(f'🔌 Loaded {len(proxies)} proxies from proxy_list.txt')
+        print(f'🔌 Loaded {len(proxies)} proxies from {os.path.basename(path)}')
         return proxies
 
     def _load_stats(self) -> dict:
